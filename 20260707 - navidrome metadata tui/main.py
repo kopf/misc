@@ -38,6 +38,8 @@ from textual.widgets import (
 
 SearchScope = Literal["all", "artist", "album", "track"]
 TransferMode = Literal["playcount", "rating", "playcount_and_rating"]
+SetField = Literal["rating", "playcount"]
+TrackAction = Literal["playcount", "rating", "playcount_and_rating", "set_rating", "set_playcount"]
 SortField = Literal["id", "artist", "album", "title", "rating", "play_count"]
 
 DEFAULT_LIMIT = 500
@@ -215,7 +217,7 @@ class NavidromeRepository:
 
         scope_sql = " AND ".join(search_clauses)
 
-        rating_expr = "COALESCE(NULLIF(ann.rating, 0), CAST(ROUND(mf.average_rating) AS INTEGER), 0)"
+        rating_expr = "COALESCE(ann.rating, 0)"
 
         order_map: dict[SortField, str] = {
             "id": "mf.id",
@@ -384,6 +386,50 @@ class NavidromeRepository:
             path=row["path"] or "",
             album_id=row["album_id"] or "",
         )
+
+    def set_metadata(
+        self,
+        user_id: str,
+        track_id: str,
+        field: SetField,
+        value: int,
+    ) -> None:
+        if field not in ("rating", "playcount"):
+            raise ValueError("Unknown metadata field")
+        if type(value) is not int or value < 0:
+            raise ValueError("Value must be a non-negative integer")
+        if field == "rating" and value > 5:
+            raise ValueError("Rating must be between 0 and 5")
+        if value > 2**63 - 1:
+            raise ValueError("Value is too large for the database")
+
+        with self._conn:
+            track = self._conn.execute(
+                "SELECT album_id FROM media_file WHERE id = ?", (track_id,)
+            ).fetchone()
+            if track is None:
+                raise ValueError("Track does not exist")
+            annotation = self._get_track_annotation(user_id, track_id)
+            item_type = str(annotation["item_type"]) if annotation else self.track_item_type
+            play_count = int(annotation["play_count"] or 0) if annotation else 0
+            rating = int(annotation["rating"] or 0) if annotation else 0
+            play_date = annotation["play_date"] if annotation else None
+            rated_at = annotation["rated_at"] if annotation else None
+
+            if field == "rating":
+                rating = value
+                rated_at = dt_to_db(datetime.now()) if value else None
+            else:
+                play_count = value
+                # Editing a count is not a new play; retain the last-played date.
+                if value == 0:
+                    play_date = None
+
+            self._upsert_track_annotation(
+                user_id, track_id, item_type, play_count, rating, play_date, rated_at
+            )
+            if field == "playcount" and track["album_id"]:
+                self._recompute_album_annotation(user_id, track["album_id"])
 
     def transfer_metadata(
         self,
@@ -642,7 +688,7 @@ class UserSelectScreen(ModalScreen[str | None]):
         self.dismiss(self.selected_user_id)
 
 
-class TransferActionScreen(ModalScreen[TransferMode | None]):
+class TransferActionScreen(ModalScreen[TrackAction | None]):
     CSS = """
     TransferActionScreen {
         align: center middle;
@@ -677,14 +723,96 @@ class TransferActionScreen(ModalScreen[TransferMode | None]):
                 yield Button("transfer playcount", id="playcount")
                 yield Button("transfer rating", id="rating")
                 yield Button("transfer playcount & rating", id="playcount_and_rating")
+                yield Button("set rating", id="set_rating")
+                yield Button("set playcount", id="set_playcount")
                 yield Button("cancel", id="cancel")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         button_id = event.button.id
-        if button_id in {"playcount", "rating", "playcount_and_rating"}:
+        if button_id in {"playcount", "rating", "playcount_and_rating", "set_rating", "set_playcount"}:
             self.dismiss(button_id)
             return
         self.dismiss(None)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class SetMetadataScreen(ModalScreen[int | None]):
+    CSS = """
+    SetMetadataScreen {
+        align: center middle;
+    }
+
+    #set-modal {
+        width: 64;
+        height: auto;
+        border: tall $primary;
+        background: $surface;
+        padding: 1 2;
+    }
+
+    #set-value, #set-error, #set-actions {
+        margin-top: 1;
+        height: auto;
+    }
+
+    #set-error {
+        color: $error;
+    }
+
+    #set-actions {
+        layout: horizontal;
+        align-horizontal: right;
+    }
+    """
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def __init__(self, field: SetField, track: TrackRow) -> None:
+        super().__init__()
+        self.field = field
+        self.track = track
+
+    def compose(self) -> ComposeResult:
+        current = self.track.rating if self.field == "rating" else self.track.play_count
+        hint = "0–5 (0 clears the rating)" if self.field == "rating" else "a non-negative integer"
+        with Container(id="set-modal"):
+            yield Static(f"Set {self.field}")
+            yield Static(f"{self.track.artist} - {self.track.title}", markup=False)
+            yield Static(f"Enter {hint}.")
+            yield Input(value=str(current), id="set-value", type="integer")
+            yield Static("", id="set-error", markup=False)
+            with Container(id="set-actions"):
+                yield Button("Cancel", id="set-cancel")
+                yield Button("Save", id="set-save", variant="primary")
+
+    def on_mount(self) -> None:
+        self.query_one("#set-value", Input).focus()
+
+    def _save(self) -> None:
+        text = self.query_one("#set-value", Input).value.strip()
+        try:
+            if not text or not text.isascii() or not text.isdecimal():
+                raise ValueError("Enter a non-negative integer.")
+            value = int(text)
+            if self.field == "rating" and value > 5:
+                raise ValueError("Rating must be between 0 and 5.")
+            if value > 2**63 - 1:
+                raise ValueError("Value is too large for the database.")
+        except ValueError as exc:
+            self.query_one("#set-error", Static).update(str(exc))
+            return
+        self.dismiss(value)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        self._save()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "set-save":
+            self._save()
+        else:
+            self.dismiss(None)
 
     def action_cancel(self) -> None:
         self.dismiss(None)
@@ -1199,16 +1327,45 @@ class NavidromeMetadataApp(App[None]):
 
     def _after_transfer_action(
         self,
-        mode: TransferMode | None,
+        mode: TrackAction | None,
         source_track: TrackRow,
     ) -> None:
         if mode is None:
+            return
+        if mode in ("set_rating", "set_playcount"):
+            field: SetField = "rating" if mode == "set_rating" else "playcount"
+            self.push_screen(
+                SetMetadataScreen(field, source_track),
+                lambda value: self._execute_set(field, source_track.id, value),
+            )
             return
 
         self.push_screen(
             TargetPickerScreen(self.repo, self.user_id or "", source_track),
             lambda target_id: self._execute_transfer(mode, source_track.id, target_id),
         )
+
+    def _execute_set(self, field: SetField, track_id: str, value: int | None) -> None:
+        if value is None:
+            self._set_status("Set cancelled")
+            return
+        try:
+            self.repo.set_metadata(self.user_id or "", track_id, field, value)
+        except Exception as exc:
+            self._set_status(f"Set failed: {exc}")
+            return
+
+        self._refresh_tracks()
+        table = self.query_one("#results-table", DataTable)
+        for index, key in enumerate(table.rows):
+            if str(key.value) == track_id:
+                table.move_cursor(row=index)
+                self.selected_track_id = track_id
+                track = self.repo.get_track(self.user_id or "", track_id)
+                if track:
+                    self._show_track_details(track)
+                break
+        self._set_status(f"Set {field} to {value}")
 
     def _execute_transfer(
         self,
